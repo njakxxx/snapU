@@ -1,0 +1,163 @@
+name: Snapmaker Original + R3men Bed Firmware
+
+# Baut die ORIGINALE Snapmaker-U1-Firmware mit eingebautem R3men Graphite Bed.
+# Werkzeug: paxx12-Buildsystem, aber nur mit dessen kleinen "common"-Overlays
+# (Version, SSH an, WLAN-Stromsparen aus, DHCP/MAC-Fixes, USB-Mount) – KEIN Extended-Paket.
+# Neue Snapmaker-Version = neue FIRMWARE_FILE in paxx12s vars.mk -> automatisch neuer Build.
+
+on:
+  schedule:
+    - cron: "41 */6 * * *"          # alle 6 Stunden (UTC)
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "paxx12-Branch/Tag/Commit für das Buildsystem (leer = develop)"
+        required: false
+        default: ""
+      force:
+        description: "Auch bauen, wenn es das Release schon gibt"
+        type: boolean
+        default: false
+
+env:
+  UPSTREAM: paxx12-snapmaker-u1/SnapmakerU1-Extended-Firmware
+  MOD_NAME: njakxxx                 # Ordnername unter overlays/mods/ (kein Bindestrich!)
+
+permissions:
+  contents: write
+
+concurrency:
+  group: r3men-stock-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.up.outputs.sha }}
+      sm: ${{ steps.up.outputs.sm }}
+      own: ${{ steps.up.outputs.own }}
+      build: ${{ steps.up.outputs.build }}
+    steps:
+      - id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_REF: ${{ inputs.ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          REF="${IN_REF:-develop}"
+          SHA=$(gh api "repos/$UPSTREAM/commits/$REF" --jq .sha)
+          SM=$(gh api "repos/$UPSTREAM/contents/vars.mk?ref=$SHA" --jq .content | base64 -d \
+               | sed -n 's/^FIRMWARE_FILE=U1_\([0-9.]*\)_.*/\1/p')
+          [ -n "$SM" ] || { echo "Snapmaker-Version nicht ermittelbar"; exit 1; }
+          OWN="v${SM}-stock-r3men"
+          BUILD=true
+          if gh release view "$OWN" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${FORCE:-false}" != "true" ]; then
+            BUILD=false
+          fi
+          echo "Snapmaker $SM (Buildsystem $REF @ ${SHA:0:7}) -> $OWN, bauen: $BUILD"
+          { echo "sha=$SHA"; echo "sm=$SM"; echo "own=$OWN"; echo "build=$BUILD"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+      SM_FULL: ${{ needs.check.outputs.sm }}
+      OWN: ${{ needs.check.outputs.own }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+    steps:
+      - name: Eigenes Repo (Mod) auschecken
+        uses: actions/checkout@v4
+        with:
+          path: self
+
+      - name: paxx12-Buildsystem auschecken
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          path: fw
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Version + Minimal-Profil "basic" anlegen
+        run: |
+          set -euo pipefail
+          VER="${SM_FULL}-stock-r3men"
+          { echo "VER=$VER"; echo "BIN=U1_${VER}_upgrade.bin"; } >> "$GITHUB_ENV"
+          # leeres Firmware-Profil: nur overlays/common + eigener Mod
+          mkdir -p fw/overlays/firmware-basic
+          DEST="fw/overlays/mods/$MOD_NAME"
+          rm -rf "$DEST" && mkdir -p "$DEST"
+          cp -a self/mod/. "$DEST/"
+          chmod +x "$DEST"/*/scripts/*.sh
+          (cd fw && make -s overlays PROFILE=basic-$MOD_NAME | tr ' ' '\n')
+
+      - name: Original-Firmware von Snapmaker laden
+        working-directory: fw
+        run: ./dev.sh make firmware
+
+      - name: Firmware bauen (PROFILE=basic-${{ env.MOD_NAME }})
+        working-directory: fw
+        env:
+          CI: "true"
+        run: |
+          export GIT_VERSION="v$VER"
+          ./dev.sh make build PROFILE=basic-$MOD_NAME OUTPUT_FILE="$BIN"
+
+      - name: Gegenprobe im gebauten Rootfs
+        working-directory: fw
+        run: |
+          set -euo pipefail
+          CFG=tmp/firmware/rootfs/home/lava/origin_printer_data/config/printer.cfg
+          sudo awk '/^\[thermistor R3men_bed\]/,/^max_temp_overshoot/' "$CFG" | tee r3men_section.txt
+          sudo grep -A12 '^\[stepper_z\]' "$CFG" | grep position_
+          sudo grep -q '^sensor_type: R3men_bed' "$CFG"
+          sudo test ! -e tmp/firmware/rootfs/home/lava/printer_data/config/extended || { echo "Extended-Teile gefunden?!"; exit 1; }
+
+      - name: Release-Notes
+        working-directory: fw
+        run: |
+          {
+            echo "**${VER}** – ORIGINALE Snapmaker-Firmware **${SM_FULL}** + R3men Graphite Heated Bed"
+            echo
+            echo "Snapmaker-Basis **${SM_FULL}** · Buildsystem: ${UPSTREAM}@${SHA:0:7}"
+            echo
+            echo "Zusätzlich zur Originalfirmware (paxx12 common-Overlays): SSH aktiv (root/snapmaker – Passwort ändern!), WLAN-Stromsparen aus, DHCP-/MAC-Fixes, USB-Mount-Fix, Versionsanzeige/Bootlogo."
+            echo
+            echo "SHA256: \`$(sha256sum "$BIN" | cut -d' ' -f1)\`"
+            echo
+            echo "Installation: .bin auf FAT32-USB-Stick -> Settings > About > Firmware Version > Local Update"
+            echo
+            echo '<details><summary>Eingespielte Konfiguration</summary>'
+            echo
+            echo '```ini'
+            cat r3men_section.txt
+            echo '```'
+            echo '</details>'
+          } > notes.md
+
+      - name: Release veröffentlichen
+        working-directory: fw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum "$BIN" > "$BIN.sha256"
+          gh release delete "$OWN" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$OWN" "$BIN" "$BIN.sha256" -R "$GITHUB_REPOSITORY" \
+            --title "$VER" --notes-file notes.md --target "${{ github.sha }}"
+
+      - name: Push-Benachrichtigung (optional, ntfy)
+        if: env.NTFY_TOPIC != ''
+        env:
+          NTFY_SERVER: ${{ vars.NTFY_SERVER || 'https://ntfy.sh' }}
+        run: |
+          curl -fsS \
+            -H "Title: Neue U1-Originalfirmware: $VER" \
+            -H "Tags: printer" \
+            -H "Click: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$OWN" \
+            -d "Snapmaker $SM_FULL + R3men Bed ist gebaut und bereit zum Download." \
+            "$NTFY_SERVER/$NTFY_TOPIC"
