@@ -86,7 +86,7 @@ jobs:
       - name: Version + Minimal-Profil "basic" anlegen
         run: |
           set -euo pipefail
-          VER="${SM_FULL}-stock-r3men"
+          VER="snapU-${SM_FULL}-SnapmakerU1_r3men"   # snapU-2.1.0.157-SnapmakerU1_r3men
           { echo "VER=$VER"; echo "BIN=U1_${VER}_upgrade.bin"; } >> "$GITHUB_ENV"
           # leeres Firmware-Profil: nur overlays/common + eigener Mod
           mkdir -p fw/overlays/firmware-basic
