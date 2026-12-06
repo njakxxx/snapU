@@ -6,6 +6,12 @@ name: Snapmaker Original + R3men Bed Firmware
 # Neue Snapmaker-Version = neue FIRMWARE_FILE in paxx12s vars.mk -> automatisch neuer Build.
 
 on:
+  # Änderung am Mod oder am Workflow -> automatisch neu bauen (auch wenn es das Release schon gibt)
+  push:
+    branches: [main]
+    paths:
+      - "mod/**"
+      - ".github/workflows/build-r3men-stock.yml"
   schedule:
     - cron: "41 */6 * * *"          # alle 6 Stunden (UTC)
   workflow_dispatch:
@@ -43,7 +49,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IN_REF: ${{ inputs.ref }}
-          FORCE: ${{ inputs.force }}
+          FORCE: ${{ inputs.force || github.event_name == 'push' }}
         run: |
           set -euo pipefail
           REF="${IN_REF:-develop}"
@@ -108,21 +114,34 @@ jobs:
           export GIT_VERSION="v$VER"
           ./dev.sh make build PROFILE=basic-$MOD_NAME OUTPUT_FILE="$BIN"
 
-      - name: Gegenprobe im gebauten Rootfs
+      - name: Gegenprobe im gebauten Rootfs (alle printer*/factory*.cfg)
         working-directory: fw
         run: |
           set -euo pipefail
-          CFG=tmp/firmware/rootfs/home/lava/origin_printer_data/config/printer.cfg
-          sudo awk '/^\[thermistor R3men_bed\]/,/^max_temp_overshoot/' "$CFG" | tee r3men_section.txt
-          sudo grep -A12 '^\[stepper_z\]' "$CFG" | grep position_
-          sudo grep -q '^sensor_type: R3men_bed' "$CFG"
+          DIR=tmp/firmware/rootfs/home/lava/origin_printer_data/config
+          TOOL="overlays/mods/$MOD_NAME/01-r3men-bed/tools/apply_r3men_bed.py"
+          mapfile -t CFGS < <(sudo find "$DIR" -maxdepth 1 \( -name 'printer*.cfg' -o -name 'factory*.cfg' \) | sort)
+          printf '%s\n' "${CFGS[@]}"
+          for f in printer.cfg printer_v2.cfg; do
+            sudo test -f "$DIR/$f" || { echo "FEHLER: $f fehlt im Rootfs"; exit 1; }
+          done
+          sudo python3 "$TOOL" --check "${CFGS[@]}"
+          : > r3men_section.txt
+          for f in printer.cfg printer_v2.cfg; do
+            {
+              echo "# ===== $f ====="
+              sudo grep -n -A1 '^# autom\. Task R3men-Heatbed' "$DIR/$f" | grep -v '^--$'
+              echo
+            } >> r3men_section.txt
+          done
+          cat r3men_section.txt
           sudo test ! -e tmp/firmware/rootfs/home/lava/printer_data/config/extended || { echo "Extended-Teile gefunden?!"; exit 1; }
 
       - name: Release-Notes
         working-directory: fw
         run: |
           {
-            echo "**${VER}** – ORIGINALE Snapmaker-Firmware **${SM_FULL}** + R3men Graphite Heated Bed"
+            echo "**${VER}** – ORIGINALE Snapmaker-Firmware **${SM_FULL}** + R3men Graphite Heated Bed (V1 + V2-Board, inkl. bed_mesh)"
             echo
             echo "Snapmaker-Basis **${SM_FULL}** · Buildsystem: ${UPSTREAM}@${SHA:0:7}"
             echo
@@ -132,7 +151,7 @@ jobs:
             echo
             echo "Installation: .bin auf FAT32-USB-Stick -> Settings > About > Firmware Version > Local Update"
             echo
-            echo '<details><summary>Eingespielte Konfiguration</summary>'
+            echo '<details><summary>Geänderte Stellen (# autom. Task R3men-Heatbed)</summary>'
             echo
             echo '```ini'
             cat r3men_section.txt
@@ -160,4 +179,17 @@ jobs:
             -H "Tags: printer" \
             -H "Click: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$OWN" \
             -d "Snapmaker $SM_FULL + R3men Bed ist gebaut und bereit zum Download." \
+            "$NTFY_SERVER/$NTFY_TOPIC"
+
+      - name: Push-Benachrichtigung bei Fehler (optional, ntfy)
+        if: failure() && env.NTFY_TOPIC != ''
+        env:
+          NTFY_SERVER: ${{ vars.NTFY_SERVER || 'https://ntfy.sh' }}
+        run: |
+          curl -fsS \
+            -H "Title: snapU-Build FEHLGESCHLAGEN" \
+            -H "Tags: warning" \
+            -H "Priority: high" \
+            -H "Click: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            -d "Build abgebrochen – meist hat sich die Firmware geändert (Prüfschritt R3men/V2). Log ansehen." \
             "$NTFY_SERVER/$NTFY_TOPIC"
